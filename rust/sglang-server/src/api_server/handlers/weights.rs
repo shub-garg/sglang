@@ -188,6 +188,15 @@ impl CoreHandle {
                 "Versioned multi-shard disk updates require frontend version coordination; use an unversioned disk update or the Python frontend.".into(),
             ));
         }
+        if update.recapture_cuda_graph
+            && self.inner.metadata.deployment_info.dp_size > 1
+            && self.inner.metadata.deployment_info.control_broadcast_local
+        {
+            return Err(CoreError::InvalidArgument(
+                "Graph recapture requires global control broadcast across attention-DP shards."
+                    .into(),
+            ));
+        }
         if update.load_format.is_none() {
             update.load_format = self.inner.metadata.load_format.clone();
         }
@@ -789,110 +798,139 @@ mod tests {
     #[tokio::test]
     async fn update_weights_from_disk_fills_the_launch_load_format_and_merges_ranks() {
         use crate::api_server::core::fanout::testing::DummyTarget;
-        let (intake_tx, intake_rx) = flume::unbounded();
-        let (abort_tx, abort_rx) = flume::unbounded();
-        let peer_reply = |success: bool| {
-            Bytes::from(
-                rmp_serde::to_vec_named(&serde_json::json!({
-                    "success": success, "message": "peer", "num_paused_requests": 2
-                }))
-                .unwrap(),
-            )
-        };
-        let handle = CoreHandle::new(
-            intake_tx,
-            abort_tx,
-            CoreConfig {
-                response_capacity: 8,
-                response_activity: Default::default(),
-                thread_panics: Default::default(),
-                startup_ready: true,
-                is_disaggregation: false,
-                multimodal: false,
-                metrics: None,
-                request_log: None,
-                generate_validator: None,
-                abort_hook: None,
-                mm_limits: Vec::new(),
-                metadata: CoreMetadata {
-                    load_format: Some("safetensors".into()),
-                    deployment_info: DeploymentInfo {
-                        dp_size: 2,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                peer_endpoints: vec![DummyTarget::replying(&[1], move |_| Ok(peer_reply(true)))],
-            },
-        );
-        let rejected = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle.update_weights_from_disk(DiskWeightUpdate {
-                model_path: "/models/new".into(),
-                weight_version: Some("v2".into()),
-                abort_all_requests: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .expect("a versioned multi-rank update must reject before scheduler dispatch")
-        .unwrap_err();
-        assert_eq!(rejected.kind(), CoreErrorKind::InvalidArgument);
-        assert!(intake_rx.try_recv().is_err(), "no scheduler load was sent");
-        assert!(
-            abort_rx.try_recv().is_err(),
-            "no active request was aborted"
-        );
-        assert!(!handle.inner.frontend.is_paused());
-        assert!(!handle.inner.frontend.is_stale());
-        let update = DiskWeightUpdate {
-            model_path: "/models/new".into(),
-            flush_cache: true,
-            ..Default::default()
-        };
-        let (outcome, items) = tokio::join!(handle.update_weights_from_disk(update), async {
-            let request = accept_intake(intake_rx.recv_async().await.unwrap());
-            let items = wire_items(&request);
-            request
-                .sink
-                .try_send(ResponseItem::Control(Bytes::from(
+        for local in [false, true] {
+            let (intake_tx, intake_rx) = flume::unbounded();
+            let (abort_tx, abort_rx) = flume::unbounded();
+            let peer_reply = |success: bool| {
+                Bytes::from(
                     rmp_serde::to_vec_named(&serde_json::json!({
-                        "success": true, "message": "Succeeded to update model weights.",
-                        "num_paused_requests": 0
+                        "success": success, "message": "peer", "num_paused_requests": 2
                     }))
                     .unwrap(),
-                )))
-                .unwrap();
-            items
-        });
-        // [tag, rid, ipc, model_path, load_format, abort_all, weight_version,
-        //  is_async, torch_empty_cache, keep_pause, recapture, token_step,
-        //  flush_cache, manifest]
-        assert_eq!(items[0].as_str(), Some("UpdateWeightFromDiskReqInput"));
-        assert_eq!(items[3].as_str(), Some("/models/new"));
-        assert_eq!(items[4].as_str(), Some("safetensors"), "launch load_format");
-        assert!(items[6].is_nil());
-        assert_eq!(items[12].as_bool(), Some(true));
-        assert!(items[13].is_nil());
-        assert_eq!(
-            outcome.unwrap(),
-            DiskUpdateOutcome {
-                success: true,
-                message: "Succeeded to update model weights. | peer".into(),
-                num_paused_requests: vec![0, 2],
-            }
-        );
-        assert!(
-            !handle.inner.frontend.is_paused(),
-            "released after the update"
-        );
-        assert!(handle.inner.frontend.is_stale(), "the facts changed");
-
-        let error = handle
-            .update_weights_from_disk(DiskWeightUpdate::default())
+                )
+            };
+            let handle = CoreHandle::new(
+                intake_tx,
+                abort_tx,
+                CoreConfig {
+                    response_capacity: 8,
+                    response_activity: Default::default(),
+                    thread_panics: Default::default(),
+                    startup_ready: true,
+                    is_disaggregation: false,
+                    multimodal: false,
+                    metrics: None,
+                    request_log: None,
+                    generate_validator: None,
+                    abort_hook: None,
+                    mm_limits: Vec::new(),
+                    metadata: CoreMetadata {
+                        load_format: Some("safetensors".into()),
+                        deployment_info: DeploymentInfo {
+                            dp_size: 2,
+                            control_broadcast_local: local,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    peer_endpoints: vec![DummyTarget::replying(&[1], move |_| {
+                        Ok(peer_reply(true))
+                    })],
+                },
+            );
+            let rejected = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                handle.update_weights_from_disk(DiskWeightUpdate {
+                    model_path: "/models/new".into(),
+                    weight_version: Some("v2".into()),
+                    abort_all_requests: true,
+                    ..Default::default()
+                }),
+            )
             .await
+            .expect("a versioned multi-rank update must reject before scheduler dispatch")
             .unwrap_err();
-        assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
+            assert_eq!(rejected.kind(), CoreErrorKind::InvalidArgument);
+            assert!(intake_rx.try_recv().is_err(), "no scheduler load was sent");
+            assert!(
+                abort_rx.try_recv().is_err(),
+                "no active request was aborted"
+            );
+            assert!(!handle.inner.frontend.is_paused());
+            assert!(!handle.inner.frontend.is_stale());
+            if local {
+                let rejected = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    handle.update_weights_from_disk(DiskWeightUpdate {
+                        model_path: "/models/new".into(),
+                        recapture_cuda_graph: true,
+                        abort_all_requests: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect("local-DP recapture must reject before dispatch")
+                .unwrap_err();
+                assert_eq!(rejected.kind(), CoreErrorKind::InvalidArgument);
+                assert!(intake_rx.try_recv().is_err(), "no scheduler load was sent");
+                assert!(
+                    abort_rx.try_recv().is_err(),
+                    "no active request was aborted"
+                );
+                assert!(!handle.inner.frontend.is_paused());
+                assert!(!handle.inner.frontend.is_stale());
+            }
+            let update = DiskWeightUpdate {
+                model_path: "/models/new".into(),
+                flush_cache: true,
+                recapture_cuda_graph: !local,
+                ..Default::default()
+            };
+            let (outcome, items) = tokio::join!(handle.update_weights_from_disk(update), async {
+                let request = accept_intake(intake_rx.recv_async().await.unwrap());
+                let items = wire_items(&request);
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(Bytes::from(
+                        rmp_serde::to_vec_named(&serde_json::json!({
+                            "success": true, "message": "Succeeded to update model weights.",
+                            "num_paused_requests": 0
+                        }))
+                        .unwrap(),
+                    )))
+                    .unwrap();
+                items
+            });
+            // [tag, rid, ipc, model_path, load_format, abort_all, weight_version,
+            //  is_async, torch_empty_cache, keep_pause, recapture, token_step,
+            //  flush_cache, manifest]
+            assert_eq!(items[0].as_str(), Some("UpdateWeightFromDiskReqInput"));
+            assert_eq!(items[3].as_str(), Some("/models/new"));
+            assert_eq!(items[4].as_str(), Some("safetensors"), "launch load_format");
+            assert!(items[6].is_nil());
+            assert_eq!(items[12].as_bool(), Some(true));
+            assert_eq!(items[10].as_bool(), Some(!local));
+            assert!(items[13].is_nil());
+            assert_eq!(
+                outcome.unwrap(),
+                DiskUpdateOutcome {
+                    success: true,
+                    message: "Succeeded to update model weights. | peer".into(),
+                    num_paused_requests: vec![0, 2],
+                }
+            );
+            assert!(
+                !handle.inner.frontend.is_paused(),
+                "released after the update"
+            );
+            assert!(handle.inner.frontend.is_stale(), "the facts changed");
+
+            let error = handle
+                .update_weights_from_disk(DiskWeightUpdate::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
+        }
     }
 
     #[tokio::test]

@@ -477,7 +477,12 @@ def _get_quant_config(
                 )
             )
         )
-        if not modelopt_mixed_config_incomplete:
+        # Backend-only ModelSlim metadata has its per-layer descriptions in
+        # quant_model_description.json rather than config.json.
+        modelslim_config_incomplete = model_config.quantization == "modelslim" and not (
+            hf_quant_config.keys() - {"quant_method"}
+        )
+        if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
             hf_quant_config["hf_config"] = model_config.hf_config
 
@@ -1389,7 +1394,13 @@ def safetensors_weights_iterator(
 
 
 def get_pp_stage_load_group() -> LoadGroup:
-    """Select only ranks handling this online load, not all-rank cold startup.
+    """Keep cold startup loaders inside one pipeline stage."""
+    parallel = get_parallel()
+    return parallel.tp_group if parallel.pp_size > 1 else _DEFAULT_LOAD_GROUP
+
+
+def get_online_weight_load_group() -> LoadGroup:
+    """Select only ranks handling this online load.
 
     Call before draft contexts override the target's parallel topology.
     """
@@ -1402,7 +1413,7 @@ def get_pp_stage_load_group() -> LoadGroup:
             if parallel.attn_tp_group.world_size > 1
             else parallel.attn_cp_group
         )
-    return parallel.tp_group if parallel.pp_size > 1 else _DEFAULT_LOAD_GROUP
+    return get_pp_stage_load_group()
 
 
 def instanttensor_weights_iterator(

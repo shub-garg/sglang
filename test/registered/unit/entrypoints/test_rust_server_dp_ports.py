@@ -15,7 +15,7 @@ from sglang.srt.rust_server import config as rust_config
 from sglang.srt.rust_server import server as rust_server
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 def _scheduler_for_typed_config(load_snapshot_writer=None):
@@ -103,6 +103,29 @@ def test_deployment_info_reports_listener_dp_rank(server_args, ranks, expected):
         extension.ServerArgs.call_args.kwargs["deployment_info"]
     )
     assert deployment_info["dp_rank"] == expected
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_deployment_info_carries_recapture_control_scope(local):
+    """The Rust handler must reject local-DP graph recapture before its
+    optional abort, using the same resolved control scope as Python."""
+    extension = MagicMock()
+    with (
+        get_context().override_server_args(),
+        get_parallel().override(
+            attn_dp_enabled=True,
+            enable_dp_attention_local_control_broadcast=local,
+            attn_dp_rank=0,
+            dp_rank=None,
+        ),
+        patch.object(rust_config, "compute_num_reserved_tokens", return_value=0),
+        patch.object(rust_config, "_launch_server_info", return_value="{}"),
+    ):
+        rust_config._build_server_args(
+            _scheduler_for_typed_config(), extension=extension
+        )
+    info = json.loads(extension.ServerArgs.call_args.kwargs["deployment_info"])
+    assert info["control_broadcast_local"] is local
 
 
 @pytest.mark.parametrize(

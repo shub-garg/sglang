@@ -12,13 +12,16 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
+    is_aborted,
     poll_and_all_reduce_attn_cp_tp_group,
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -48,6 +51,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
@@ -61,7 +65,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import async_d2h, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -85,6 +89,10 @@ if TYPE_CHECKING:
 
 _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
 _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
+
+# Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
+# on: no MLA, and no transferred state but these. Others keep the result path.
+_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset()
 
 
 def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
@@ -207,7 +215,6 @@ class SchedulerPPMixin:
             RpcReqInput,
             UpdateWeightFromDiskReqInput,
             UpdateWeightsFromTensorReqInput,
-            BeginWeightUpdateReqInput,
             EndWeightUpdateReqInput,
         ],
         ...,
@@ -339,6 +346,140 @@ class SchedulerPPMixin:
                 self._sched_idled = True
                 self.on_idle()
 
+    def _pp_pd_early_send_enabled(self: Scheduler) -> bool:
+        """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND, where the last chunk needs nothing
+        that only the result brings and the engine can leave the aux to another stage
+        (only the Mooncake sender takes ``send_aux``), on a verified layout."""
+        if not (
+            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get()
+            and get_parallel().pp_size > 1
+        ):
+            return False
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        return (
+            get_disagg().disaggregation_transfer_backend == "mooncake"
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            and not kv_mgr.is_mla_backend
+            and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
+            and get_disagg().disaggregation_decode_allocation_policy
+            != "prefill_complete"
+            and self.kv_checksum_computer is None
+            and not self.enable_staging
+            and not self.enable_unified_cache_external_linker
+            and not self.spec_algorithm.is_eagle()
+            and not _is_npu
+        )
+
+    def _pp_pd_early_send_eligible(self: Scheduler, batch: ScheduleBatch, req: Req):
+        """Whether req finishes its prefill in batch and its last chunk can leave
+        before the result: bootstrapped, not aborted, aux needs only the token."""
+        return (
+            req is not batch.chunked_req
+            and req.extend_end >= len(req.origin_input_ids)
+            and not req.pending_bootstrap
+            and req.metadata_buffer_index >= 0
+            and req.discard_output_reason is None
+            and not is_aborted(req)
+            and _may_send_last_chunk_early(req)
+        )
+
+    def _pp_pd_early_send_last_chunks(
+        self: Scheduler, batch: ScheduleBatch, result, launch_event
+    ) -> None:
+        """Send the last KV chunk of each request batch finishes when this stage's
+        forward of it ends, not when its result returns pp_size - 1 micro-batches
+        later. A non-last stage sends now, fenced on the forward, without aux; the
+        last stage sends with the first token once its D2H lands."""
+        reqs = [
+            (i, req)
+            for i, req in enumerate(batch.reqs)
+            if self._pp_pd_early_send_eligible(batch, req)
+        ]
+        if not reqs:
+            return
+        if not self.pp_group.is_last_rank:
+            pp_size = get_parallel().pp_size
+            last_stage_layers = range(
+                *get_pp_indices(
+                    self.model_config.num_hidden_layers, pp_size - 1, pp_size
+                )
+            )
+            for _, req in reqs:
+                # A decode rank that never pulls the last stage (decode runs PP)
+                # reads its aux from this stage, so it keeps the result path.
+                sender = req.disagg_kv_sender
+                if sender.kv_mgr.decode_pulls_last_pp_stage(
+                    sender.bootstrap_room, last_stage_layers
+                ):
+                    self._pp_pd_send_last_chunk_early(req, launch_event, None)
+            return
+        logits_output = result.logits_output
+        # Auxiliary output can add customized_info only when the result is
+        # consumed, so its aux write must stay on that path. Earlier stages
+        # can still send KV without aux.
+        if (
+            result.forward_auxiliary_output is not None
+            or result.auxiliary_host_output is not None
+            or (
+                logits_output is not None
+                and (
+                    logits_output.customized_info is not None
+                    or logits_output.auxiliary_device_output is not None
+                )
+            )
+        ):
+            return
+        with self.forward_stream_ctx:
+            first_tokens = async_d2h(result.next_token_ids)
+            ready = self.device_module.Event()
+            ready.record(self.device_module.current_stream())
+        self.disagg_prefill_early_send_pending.append(
+            (batch.forward_iter, ready, first_tokens, reqs)
+        )
+
+    def _pp_pd_flush_early_sends(
+        self: Scheduler, block_upto_forward_iter: Optional[int] = None
+    ) -> None:
+        """Last stage: send the queued last chunks whose first-token D2H landed;
+        wait for those launched at or before block_upto_forward_iter."""
+        pending = self.disagg_prefill_early_send_pending
+        while pending:
+            forward_iter, ready, first_tokens, reqs = pending[0]
+            if (
+                block_upto_forward_iter is not None
+                and forward_iter <= block_upto_forward_iter
+            ):
+                ready.synchronize()
+            elif not ready.query():
+                return
+            pending.popleft()
+            for i, req in reqs:
+                # Aborted since launch: its result retires it instead.
+                if not is_aborted(req):
+                    self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
+
+    def _pp_pd_send_last_chunk_early(
+        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
+    ) -> None:
+        if wait_event is not None:
+            # Consumed by the first transfer chunk; the worker waits before reading.
+            req.disagg_kv_sender._next_send_wait_event = wait_event
+        self._send_kv(
+            req,
+            end_idx=len(req.origin_input_ids),
+            first_output_id=first_output_id,
+            send_aux=first_output_id is not None,
+        )
+        self.disagg_prefill_early_sent_rids.add(req.rid)
+        stats = self.disagg_prefill_early_send_stats
+        stats["early"] += 1
+        (logger.info if stats["early"] == 1 else logger.debug)(
+            "PP PD prefill early send: %d last chunks sent at forward end; "
+            "%d results held their checkpoint frees until the transfer's end.",
+            stats["early"],
+            stats["deferred"],
+        )
+
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
         """
@@ -366,6 +507,24 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+
+        # All stages or none: results hold their checkpoint frees alike, even
+        # when stages have different settings or unsupported layouts.
+        votes = [None] * get_parallel().pp_size
+        torch.distributed.all_gather_object(
+            votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
+        )
+        early_send = all(votes)
+        if early_send:
+            self.disagg_prefill_early_send_on = True
+            self.disagg_prefill_early_sent_rids = set()
+            self.disagg_prefill_early_send_pending = deque()
+            self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
+            self.disagg_prefill_deferred_frees = {}
+            logger.info(
+                "PP PD prefill: each stage sends a request's last KV chunk when its "
+                "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
+            )
 
         while True:
             server_is_idle = True
@@ -435,6 +594,12 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if early_send:
+                        self._pp_pd_early_send_last_chunks(
+                            cur_batch, result, self.launch_event
+                        )
+                if early_send:
+                    self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -446,6 +611,10 @@ class SchedulerPPMixin:
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if early_send:
+                        # Its early sends must be made first; the queue is in
+                        # launch order, so later forwards stay queued on the GPU.
+                        self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
@@ -1023,6 +1192,10 @@ class SchedulerPPMixin:
         return p2p_work
 
     def _pp_dispatch_weight_update(self: Scheduler, recv_req) -> None:
+        if isinstance(recv_req, BeginWeightUpdateReqInput):
+            assert recv_req is self.weight_updater._pending_pipeline_begin
+            self.weight_updater._pipeline_begin_dispatched = True
+            return
         # A raw request can be relayed while a pause still holds its dispatch.
         # The preceding stage's verdict, rather than a later mutation of that
         # already-copied request, decides whether this stage may open weights.
@@ -1034,6 +1207,8 @@ class SchedulerPPMixin:
             and not isinstance(recv_req, EndWeightUpdateReqInput)
             and not getattr(earlier[1], "weights_loaded", earlier[1].success)
         ):
+            if isinstance(recv_req, UpdateWeightsFromTensorReqInput):
+                self.weight_updater.discard_tensor_payload(recv_req)
             output = earlier[1]
         else:
             # End still closes a local session after an earlier stage failed.
@@ -1047,7 +1222,6 @@ class SchedulerPPMixin:
             RpcReqOutput,
             UpdateWeightFromDiskReqOutput,
             UpdateWeightsFromTensorReqOutput,
-            BeginWeightUpdateReqOutput,
             EndWeightUpdateReqOutput,
         ],
         recv_req: Union[
@@ -1055,7 +1229,6 @@ class SchedulerPPMixin:
             RpcReqInput,
             UpdateWeightFromDiskReqInput,
             UpdateWeightsFromTensorReqInput,
-            BeginWeightUpdateReqInput,
             EndWeightUpdateReqInput,
         ],
         *,
@@ -1067,7 +1240,6 @@ class SchedulerPPMixin:
             (
                 UpdateWeightFromDiskReqOutput,
                 UpdateWeightsFromTensorReqOutput,
-                BeginWeightUpdateReqOutput,
                 EndWeightUpdateReqOutput,
             ),
         )
@@ -1138,6 +1310,40 @@ class SchedulerPPMixin:
             (verdict,) = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
             self.send_control_output(verdict, recv_req)
         self._pp_reqs_awaiting_verdict = ()
+        self._pp_finish_weight_update_begin()
+
+    def _pp_finish_weight_update_begin(self: Scheduler) -> None:
+        updater = self.weight_updater
+        request = updater._pending_pipeline_begin
+        if request is None:
+            return
+        # Like the flush vote, run only after every stage issued this turn's
+        # sends and consumed its earlier verdicts. A pause may still hold the
+        # begin on one stage; keep draining microbatches until all dispatched.
+        (dispatched,) = self._pp_flush_vote(
+            [updater._pipeline_begin_dispatched], across_stages=True
+        )
+        if not dispatched:
+            return
+        error, runners = updater.prepare_weight_update(request)
+        errors = [None] * self.pp_group.world_size
+        torch.distributed.all_gather_object(errors, error, self.pp_group.cpu_group)
+        message = " | ".join(
+            f"PP stage {stage}: {error}"
+            for stage, error in enumerate(errors)
+            if error is not None
+        )
+        if message:
+            output = BeginWeightUpdateReqOutput(success=False, message=message)
+        else:
+            output = updater.open_weight_update(request, runners)
+            # No rank may accept the first tensor update before every stage
+            # has restored its packed storage and opened the session.
+            self._pp_flush_vote([True], across_stages=True)
+        updater._pending_pipeline_begin = None
+        updater._pipeline_begin_dispatched = False
+        if self.pp_group.is_first_rank:
+            self.send_control_output(output, request)
 
     def _pp_recv_pyobj_from_prev_stage(self: Scheduler, tag: int = 0):
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:

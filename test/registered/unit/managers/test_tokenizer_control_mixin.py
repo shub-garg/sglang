@@ -38,7 +38,7 @@ from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestFlushCache(CustomTestCase):
@@ -188,6 +188,7 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
             commits=0,
             flush_ok=True,
             received=0,
+            tensor_payloads=0,
         )
         tasks = []
         updates = []
@@ -208,6 +209,10 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
                 state.received += 1
                 return []
 
+            def deserialize(payloads):
+                state.tensor_payloads += 1
+                return []
+
             updater = SimpleNamespace(
                 **{
                     name: load
@@ -225,7 +230,7 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
                 tp_worker=SimpleNamespace(
                     model_runner=runner,
                     weight_update_runners=lambda runner=runner: [("target", runner)],
-                    deserialize_own_rank=lambda payload: [],
+                    deserialize_own_rank=deserialize,
                 ),
                 draft_worker=None,
                 memory_saver_adapter=None,
@@ -560,6 +565,15 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
             self.assertEqual(state.commits, 0)
             if route == "distributed":
                 self.assertEqual(state.received, len(residents))
+                await asyncio.gather(*tasks)
+            elif route == "tensor":
+                self.assertEqual(state.tensor_payloads, len(residents))
+                self.assertTrue(
+                    all(
+                        not native._session.loaded_weights
+                        for native in state.native_updates
+                    )
+                )
                 await asyncio.gather(*tasks)
             else:
                 self.assertEqual(tasks, [])

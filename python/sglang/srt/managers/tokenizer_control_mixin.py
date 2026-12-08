@@ -750,11 +750,6 @@ class TokenizerControlMixin:
             "data-parallel replicas are not supported for update weights from tensor"
         )
 
-        if error := self._native_weight_update_error(obj):
-            return False, error
-        if obj.abort_all_requests:
-            self.abort_request(abort_all=True)
-
         obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(
             obj.serialized_named_tensors
         )
@@ -762,6 +757,15 @@ class TokenizerControlMixin:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
         except ValueError as e:
             return False, str(e)
+
+        if error := self._native_weight_update_error(obj):
+            rejected = msgspec.structs.replace(
+                obj, weight_version=None, receive_only_error=error
+            )
+            results = await self.update_weights_from_tensor_communicator(rejected)
+            return FanOutCommunicator.merge_results(results)
+        if obj.abort_all_requests:
+            self.abort_request(abort_all=True)
 
         success, message = await self._weight_update_session_call(
             self.update_weights_from_tensor_communicator, obj
@@ -1165,7 +1169,12 @@ class TokenizerControlMixin:
         else:
             results = reader.read_all()
 
-        return results
+        # Each snapshot plus what was sent to its rank that it has not taken
+        # in: the requests that sit in the scheduler's input while it is busy.
+        pushed = self.all_pushed_to_ranks
+        if pushed is None:
+            return results
+        return [pushed.fill(load) for load in results]
 
     async def open_session(
         self: TokenizerManager,

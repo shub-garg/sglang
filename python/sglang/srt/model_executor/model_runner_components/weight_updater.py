@@ -27,7 +27,7 @@ from sglang.srt.model_loader.loader import (
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
-    get_pp_stage_load_group,
+    get_online_weight_load_group,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_model, get_parallel
@@ -243,7 +243,7 @@ class WeightUpdater:
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
             load_format=load_format,
-            load_group=get_pp_stage_load_group()
+            load_group=get_online_weight_load_group()
             if load_group is _DEFAULT_LOAD_GROUP
             else load_group,
         )

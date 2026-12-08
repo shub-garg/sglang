@@ -74,7 +74,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
-from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
+from sglang.srt.model_loader.weight_utils import get_online_weight_load_group
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_model,
@@ -154,6 +154,8 @@ class SchedulerWeightUpdaterManager:
     tp_cpu_group: Any = field(init=False)
     _pending_rejected_receive: Optional[UpdateWeightsFromDistributedReqInput] = None
     _held_control_requests: List[Any] = field(default_factory=list)
+    _pending_pipeline_begin: Optional[BeginWeightUpdateReqInput] = None
+    _pipeline_begin_dispatched: bool = False
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
@@ -166,14 +168,34 @@ class SchedulerWeightUpdaterManager:
     ) -> List[Any]:
         # The ordinary poll passes its list through without copying it. Only
         # controls held behind a completed receive need prepending.
-        if not self._held_control_requests or self.has_pending_rejected_receive():
-            return [] if received is None else received
-        requests, self._held_control_requests = self._held_control_requests, []
-        if received:
-            requests.extend(received)
+        requests = [] if received is None else received
+        if (
+            self._held_control_requests
+            and not self.has_pending_rejected_receive()
+            and self._pending_pipeline_begin is None
+        ):
+            held, self._held_control_requests = self._held_control_requests, []
+            held.extend(requests)
+            requests = held
+        # Observe before PauseState can hold the dispatch: every PP stage
+        # must join the same end-of-turn readiness vote.
+        if (
+            requests
+            and get_parallel().pp_size > 1
+            and self._pending_pipeline_begin is None
+        ):
+            self._pending_pipeline_begin = next(
+                (req for req in requests if isinstance(req, BeginWeightUpdateReqInput)),
+                None,
+            )
         return requests
 
     def defer_control_request(self, recv_req) -> bool:
+        if self._pipeline_begin_dispatched:
+            # A following request cannot change readiness or session state
+            # between the pipeline preflight and opening the session.
+            self._held_control_requests.append(recv_req)
+            return True
         if self.has_pending_rejected_receive():
             # Keep later pause/destroy/session controls behind the receive.
             # Work and aborts must still reach batch sync while it is pending.
@@ -288,9 +310,7 @@ class SchedulerWeightUpdaterManager:
         after_load: Optional[Callable[[Any], None]] = None,
     ) -> Tuple[bool, str, bool]:
         success, message = True, "Success"
-        attempted = False
         for _, runner in self._select_runners(selector):
-            attempted = True
             # Agree after each runner: a peer that failed the target must not
             # leave successful ranks entering the draft's loading operations.
             success, message = self._run_native_update(lambda: update(runner))
@@ -311,7 +331,7 @@ class SchedulerWeightUpdaterManager:
                     self._session, loaded_weights=True
                 )
             self.record_weight_version_after_update(recv_req.weight_version)
-        if attempted and recv_req.flush_cache:
+        if recv_req.flush_cache:
             # A failed loader may already have written weights. All ranks must
             # enter invalidation, including those whose local loader failed.
             flushed, flush_message = self._run_native_update(
@@ -339,22 +359,17 @@ class SchedulerWeightUpdaterManager:
                     success=False,
                     message="Versioned weight updates are not supported with pipeline parallelism.",
                 )
-            if error := getattr(recv_req, "pp_load_error", None):
-                return UpdateWeightFromDiskReqOutput(success=False, message=error)
             idle, message = self._agree_native_update(
                 self.is_fully_idle(ignore_waiting=self.scheduler.pause_state.paused),
                 "Pipeline disk reload requires an idle engine.",
             )
             if not idle:
-                # The same request is relayed after dispatch. A later idle
-                # stage must not reload behind a busy stage's refusal.
-                recv_req.pp_load_error = message
                 return UpdateWeightFromDiskReqOutput(success=False, message=message)
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             # Capture the receiving control cohort before a draft runner's
             # weight scope changes the active model's parallel topology.
-            load_group = get_pp_stage_load_group()
+            load_group = get_online_weight_load_group()
             success, message, weights_loaded = self._update_native_runners(
                 recv_req,
                 selector="all",
@@ -374,13 +389,6 @@ class SchedulerWeightUpdaterManager:
             )
             if not success:
                 logger.error(message)
-            if get_parallel().pp_size > 1 and not weights_loaded:
-                # A refused loader can be stage-local (for example, a missing
-                # checkpoint mount). Do not let later stages install a new
-                # checkpoint after this stage has already reported failure.
-                recv_req.pp_load_error = (
-                    message or "An earlier pipeline stage failed to load weights."
-                )
             return UpdateWeightFromDiskReqOutput(
                 success=success,
                 message=message,
@@ -477,11 +485,35 @@ class SchedulerWeightUpdaterManager:
                 break
         return success, message
 
+    def _deserialize_tensor_payload(self, recv_req: UpdateWeightsFromTensorReqInput):
+        # Every rank must consume its own producer reference, even when it
+        # hosts no selected runner or a preceding stage refused the update.
+        try:
+            tensors = self.tp_worker.deserialize_own_rank(
+                recv_req.serialized_named_tensors
+            )
+            if recv_req.load_format != "flattened_bucket":
+                tensors = unwrap_local_serialized_tensors(
+                    tensors, device=self.tp_worker.model_runner.device
+                )
+            return tensors
+        except Exception:
+            logger.exception("Failed to deserialize weights on this TP rank")
+            raise
+
+    def discard_tensor_payload(self, recv_req: UpdateWeightsFromTensorReqInput) -> None:
+        self._deserialize_tensor_payload(recv_req)
+
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
+        if error := getattr(recv_req, "receive_only_error", None):
+            self.discard_tensor_payload(recv_req)
+            return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         if error := self._pipeline_idle_error(recv_req):
+            self.discard_tensor_payload(recv_req)
             return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         if self._session is None:
+            self.discard_tensor_payload(recv_req)
             return UpdateWeightsFromTensorReqOutput(
                 success=False,
                 message="update_weights_from_tensor must run between "
@@ -489,19 +521,7 @@ class SchedulerWeightUpdaterManager:
             )
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
-            try:
-                named_tensors = self.tp_worker.deserialize_own_rank(
-                    recv_req.serialized_named_tensors
-                )
-                runners = self._select_runners(recv_req.selector)
-                # A PP stage hosting none of the selected runners must not open the handles.
-                if runners and recv_req.load_format != "flattened_bucket":
-                    named_tensors = unwrap_local_serialized_tensors(
-                        named_tensors, device=self.tp_worker.model_runner.device
-                    )
-            except Exception:
-                logger.exception("Failed to deserialize weights on this TP rank")
-                raise
+            named_tensors = self._deserialize_tensor_payload(recv_req)
 
             def release_weights():
                 nonlocal named_tensors
@@ -579,15 +599,14 @@ class SchedulerWeightUpdaterManager:
         )
         return None if idle else message
 
-    def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
-        """Open the session: restore in-place-packed weights on the selected runners."""
+    def prepare_weight_update(self, recv_req: BeginWeightUpdateReqInput):
+        """Check readiness without unpacking weights or opening a session."""
         if error := self._pipeline_idle_error(recv_req):
-            return BeginWeightUpdateReqOutput(success=False, message=error)
+            return error, []
         if self._session is not None:
-            return BeginWeightUpdateReqOutput(
-                success=False,
-                message="a weight-update session is already open; "
-                "call end_weight_update() first",
+            return (
+                "a weight-update session is already open; call end_weight_update() first",
+                [],
             )
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
             _unsupported_derived_weight_cache_error,
@@ -605,14 +624,24 @@ class SchedulerWeightUpdaterManager:
             if error is not None:
                 break
         ready, message = self._agree_native_update(error is None, error or "Success")
-        if not ready:
-            return BeginWeightUpdateReqOutput(success=False, message=message)
+        return (None, runners) if ready else (message, [])
+
+    def open_weight_update(self, recv_req: BeginWeightUpdateReqInput, runners):
+        # The caller holds subsequent inputs until every stage has passed
+        # prepare_weight_update; do not recheck transient predicates here.
         self.scheduler.wait_for_launched_forward()
         for _, runner in runners:
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
         control_request_barrier()
         return BeginWeightUpdateReqOutput(success=True, message="Success")
+
+    def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
+        """Open the session: restore in-place-packed weights on the selected runners."""
+        error, runners = self.prepare_weight_update(recv_req)
+        if error is not None:
+            return BeginWeightUpdateReqOutput(success=False, message=error)
+        return self.open_weight_update(recv_req, runners)
 
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
         """Finalize the runners begin opened; post_load_weights only if no load ran (P2P/RDMA)."""

@@ -11,8 +11,6 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import (  # noqa: E402
-    BeginWeightUpdateReqInput,
-    BeginWeightUpdateReqOutput,
     EndWeightUpdateReqInput,
     EndWeightUpdateReqOutput,
     ReleaseMemoryOccupationReqInput,
@@ -28,7 +26,7 @@ from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
 )
 from sglang.srt.runtime_context import get_context, get_parallel
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestReleaseVerdictRing(CustomTestCase):
@@ -44,7 +42,6 @@ class TestReleaseVerdictRing(CustomTestCase):
                 UpdateWeightsFromTensorReqInput(serialized_named_tensors=[b"", b""]),
                 UpdateWeightsFromTensorReqOutput,
             ),
-            (BeginWeightUpdateReqInput(), BeginWeightUpdateReqOutput),
             (EndWeightUpdateReqInput(), EndWeightUpdateReqOutput),
         )
         for request, reply_type in routes:
@@ -80,7 +77,8 @@ class TestReleaseVerdictRing(CustomTestCase):
                         is_first_rank=False, is_last_rank=False
                     )
                     scheduler.weight_updater = SimpleNamespace(
-                        defer_control_request=lambda req: False
+                        defer_control_request=lambda req: False,
+                        discard_tensor_payload=Mock(),
                     )
                     scheduler._pp_verdict_send_work = []
                     scheduler._pp_send_pyobj_to_next_stage = Mock(return_value=[])
@@ -101,6 +99,15 @@ class TestReleaseVerdictRing(CustomTestCase):
                     self.assertEqual(
                         events, ["verdict", "mutate"] if should_mutate else ["verdict"]
                     )
+                    if (
+                        isinstance(request, UpdateWeightsFromTensorReqInput)
+                        and not earlier_loaded
+                    ):
+                        scheduler.weight_updater.discard_tensor_payload.assert_called_once_with(
+                            request
+                        )
+                    else:
+                        scheduler.weight_updater.discard_tensor_payload.assert_not_called()
                     (sent,), _ = scheduler._pp_send_pyobj_to_next_stage.call_args
                     self.assertFalse(sent[1].success)
                     self.assertIn("earlier refusal", sent[1].message)
@@ -120,6 +127,7 @@ class TestReleaseVerdictRing(CustomTestCase):
             _pp_send_pyobj_to_next_stage=Mock(return_value=["send"]),
             _pp_recv_pyobj_from_prev_stage=Mock(return_value=from_prev_stage),
             send_control_output=Mock(),
+            _pp_finish_weight_update_begin=Mock(),
         )
 
     def test_a_busy_first_stage_answers_without_waiting_for_later_stages(self):
