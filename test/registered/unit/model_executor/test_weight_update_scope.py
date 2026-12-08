@@ -172,6 +172,7 @@ class TestWeightUpdateScope(CustomTestCase):
                 updater_module.WeightUpdater, "_assert_weight_cache_inactive"
             ),
             mock.patch.object(updater_module, "_engine_rank", return_value=0),
+            mock.patch.object(updater_module, "monkey_patch_torch_reductions"),
         ):
             ok, message = updater.update_weights_from_tensor(
                 [("w", torch.zeros(1))], load_format=None

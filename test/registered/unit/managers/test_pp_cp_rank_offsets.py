@@ -69,6 +69,9 @@ class TestReleaseVerdictRing(CustomTestCase):
                     scheduler.flush_wrapper = SimpleNamespace(
                         check_pending=lambda: None
                     )
+                    scheduler.checkpoint_manager = SimpleNamespace(
+                        check_pending=lambda: None
+                    )
                     scheduler.external_corpus_manager = None
                     scheduler.enable_unified_cache_external_linker = False
                     scheduler.rust_server = None

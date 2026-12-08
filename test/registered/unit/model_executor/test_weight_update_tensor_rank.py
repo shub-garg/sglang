@@ -115,6 +115,9 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         for patcher in (
             patch("torch.distributed.barrier"),
             patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+            ),
+            patch(
                 "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
