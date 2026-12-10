@@ -362,6 +362,9 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
         scheduler.external_corpus_manager = None
         scheduler.enable_unified_cache_external_linker = False
+        scheduler.weight_updater = SimpleNamespace(
+            defer_control_request=lambda req: False
+        )
 
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):
@@ -546,6 +549,8 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
                 self.assertIsNone(request.mm_inputs)
 
     def test_vmm_batch_dispatches_good_and_failed_requests_individually(self):
+        """A batch held behind session begin must retain its payload until
+        dispatch; then a bad item must not discard the healthy item."""
         from sglang.srt.managers import scheduler as scheduler_module
 
         class TokenizedRequest:
@@ -573,6 +578,9 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         )
         requests = [TokenizedRequest(), TokenizedRequest()]
         batch = BatchRequest(requests)
+        scheduler.weight_updater.defer_control_request = MagicMock(
+            side_effect=[True, False]
+        )
 
         with (
             patch.object(
@@ -590,6 +598,11 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             ),
         ):
             scheduler.process_input_requests([batch])
+            scheduler._materialize_cuda_vmm_inputs.assert_not_called()
+            scheduler.handle_generate_request.assert_not_called()
+            scheduler.process_input_requests([batch])
+
+        scheduler._materialize_cuda_vmm_inputs.assert_called_once_with(batch)
 
         self.assertEqual(
             scheduler.handle_generate_request.call_args_list,
