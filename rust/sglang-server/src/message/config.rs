@@ -644,6 +644,7 @@ pub struct DeploymentInfo {
     pub node_rank: u32,
     pub nnodes: u32,
     pub dp_size: u32,
+    pub pp_size: u32,
     pub dp_rank: Option<u32>,
     pub dist_init_addr: Option<String>,
     pub base_gpu_id: u32,

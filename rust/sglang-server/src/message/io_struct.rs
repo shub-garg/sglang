@@ -306,10 +306,14 @@ control_messages! {
     /// `/begin_weight_update`: Python's `BeginWeightUpdateReqInput`.
     BeginWeightUpdateReqInput {
         selector: String,
+        weight_version: Option<String>,
+        phase: String,
     }
 
     /// `/end_weight_update`: Python's `EndWeightUpdateReqInput`.
-    EndWeightUpdateReqInput {}
+    EndWeightUpdateReqInput {
+        phase: String,
+    }
 
     /// `/plugin_weight_update`: Python's `PluginWeightUpdateReqInput`.
     PluginWeightUpdateReqInput {
@@ -759,14 +763,24 @@ impl UpdateWeightsFromIPCReqInput {
 }
 
 impl BeginWeightUpdateReqInput {
-    pub fn new(rid: String, selector: String) -> Self {
-        Self { rid, selector }
+    pub fn new(
+        rid: String,
+        selector: String,
+        weight_version: Option<String>,
+        phase: String,
+    ) -> Self {
+        Self {
+            rid,
+            selector,
+            weight_version,
+            phase,
+        }
     }
 }
 
 impl EndWeightUpdateReqInput {
-    pub fn new(rid: String) -> Self {
-        Self { rid }
+    pub fn new(rid: String, phase: String) -> Self {
+        Self { rid, phase }
     }
 }
 
@@ -1244,7 +1258,7 @@ mod tests {
     }
 
     /// A session turn lands at Python's slots: the top-level `session_id` at
-    /// idx 20 and `SessionParams` at idx 21 as the positional 5-array its
+    /// idx 20 and `SessionParams` at idx 21 as the positional 6-array its
     /// `array_like` struct decodes.
     #[test]
     fn header_session_params_are_positional() {
@@ -1257,6 +1271,7 @@ mod tests {
                 offset: None,
                 replace: None,
                 drop_previous_output: Some(true),
+                share_history: Some(true),
             }),
             ..Default::default()
         };
@@ -1271,6 +1286,7 @@ mod tests {
                 "turn-1".into(),
                 rmpv::Value::Nil,
                 rmpv::Value::Nil,
+                true.into(),
                 true.into()
             ])
         );

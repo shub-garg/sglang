@@ -1,6 +1,8 @@
 import unittest
+from queue import Queue
+from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -12,7 +14,6 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import (  # noqa: E402
     EndWeightUpdateReqInput,
-    EndWeightUpdateReqOutput,
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     UpdateWeightFromDiskReqInput,
@@ -42,7 +43,6 @@ class TestReleaseVerdictRing(CustomTestCase):
                 UpdateWeightsFromTensorReqInput(serialized_named_tensors=[b"", b""]),
                 UpdateWeightsFromTensorReqOutput,
             ),
-            (EndWeightUpdateReqInput(), EndWeightUpdateReqOutput),
         )
         for request, reply_type in routes:
             for earlier_loaded in (False, True):
@@ -130,7 +130,7 @@ class TestReleaseVerdictRing(CustomTestCase):
             _pp_send_pyobj_to_next_stage=Mock(return_value=["send"]),
             _pp_recv_pyobj_from_prev_stage=Mock(return_value=from_prev_stage),
             send_control_output=Mock(),
-            _pp_finish_weight_update_begin=Mock(),
+            _pp_finish_weight_session=Mock(),
         )
 
     def test_a_busy_first_stage_answers_without_waiting_for_later_stages(self):
@@ -204,6 +204,65 @@ class TestReleaseVerdictRing(CustomTestCase):
                     self.assertIn("checkpoint missing", verdict.message)
                 if not first_flushed:
                     self.assertIn("flush refused", verdict.message)
+
+
+class TestPipelineSessionExchange(CustomTestCase):
+    def test_session_progress_does_not_block_empty_consensus(self):
+        """The final stage must finish its older empty consensus send before
+        joining the session exchange; PP0 must stay free to receive it."""
+        from sglang.srt.managers.scheduler_components.weight_updater import (
+            exchange_pipeline_session,
+        )
+
+        channels = {
+            (source, target, tag): Queue()
+            for source in (2, 10, 18)
+            for target in (2, 10, 18)
+            for tag in (0, 2)
+        }
+
+        def rendezvous(data, rank, group=None, *, src, dst, tag=0):
+            channel = channels[src, dst, tag]
+            if rank == src:
+                consumed = Event()
+                channel.put((data, consumed))
+                if not consumed.wait(timeout=3):
+                    raise TimeoutError("receiver needs its next scheduler turn")
+                return []
+            value, consumed = channel.get(timeout=3)
+            consumed.set()
+            return value
+
+        futures = []
+
+        def start(stage):
+            return exchange_pipeline_session(
+                "busy" if stage == 1 else None,
+                pp_rank=stage,
+                pp_size=3,
+                tp_size=8,
+                dp_offset=2,
+                group=None,
+            )
+
+        def last_stage():
+            rendezvous([], 18, src=18, dst=2, tag=0)
+            futures.append(start(2))
+
+        with patch(
+            "sglang.srt.utils.process_group.point_to_point_pyobj",
+            side_effect=rendezvous,
+        ):
+            first = start(0)
+            middle = start(1)
+            last = Thread(target=last_stage, daemon=True)
+            last.start()
+            self.assertFalse(first.done())
+            self.assertEqual(rendezvous([], 2, src=18, dst=2, tag=0), [])
+            last.join(timeout=3)
+            self.assertFalse(last.is_alive())
+            for future in (first, middle, *futures):
+                self.assertEqual(future.result(timeout=3), [None, "busy", None])
 
 
 if __name__ == "__main__":

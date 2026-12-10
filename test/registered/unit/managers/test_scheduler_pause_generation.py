@@ -115,7 +115,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.weight_updater = SimpleNamespace(
             take_held_control_requests=lambda received: received,
             defer_control_request=lambda req: False,
-            _pending_pipeline_begin=None,
+            _pending_session_control=None,
         )
         scheduler.pause_state = PauseState()
         scheduler.enable_skip_finishing_decode = False

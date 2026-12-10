@@ -106,12 +106,13 @@ def test_deployment_info_reports_listener_dp_rank(server_args, ranks, expected):
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_deployment_info_carries_recapture_control_scope(local):
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_deployment_info_carries_recapture_control_scope(local, pp_size):
     """The Rust handler must reject local-DP graph recapture before its
     optional abort, using the same resolved control scope as Python."""
     extension = MagicMock()
     with (
-        get_context().override_server_args(),
+        get_context().override_server_args(pp_size=pp_size),
         get_parallel().override(
             attn_dp_enabled=True,
             enable_dp_attention_local_control_broadcast=local,
@@ -126,6 +127,7 @@ def test_deployment_info_carries_recapture_control_scope(local):
         )
     info = json.loads(extension.ServerArgs.call_args.kwargs["deployment_info"])
     assert info["control_broadcast_local"] is local
+    assert info["pp_size"] == pp_size
 
 
 @pytest.mark.parametrize(

@@ -158,6 +158,10 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # Token-level insertion point. When set, the new request's tokens are
     # spliced into the accumulated context at this position instead of being
     # appended at the end (i.e. ``context[:offset] + new_tokens``).
+    # A streaming session takes only a negative offset, which forks it: the
+    # request continues from finished turn `rid` (default: the latest) minus that
+    # many tokens of its output, sends only the tokens to add, and runs outside
+    # the session.
     offset: Optional[int] = None
     # Unsupported: a request that sets it is rejected. The field keeps the
     # positional (array_like) wire layout of the fields after it.
@@ -166,6 +170,11 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
     drop_previous_output: Optional[bool] = None
+    # Streaming sessions only: every turn, not just the first, puts the session's
+    # KV into the prefix cache. A turn under another cache namespace than the
+    # first (new media, another cache_salt) shares nothing. A hybrid model that
+    # cannot save its recurrent state at an exact depth aborts the request.
+    share_history: Optional[bool] = None
 
 
 # Type definitions for multimodal input data
@@ -2364,6 +2373,7 @@ class UpdateWeightFromDiskReqOutput(BaseReq, kw_only=True):
     num_paused_requests: int = 0
     # Loading can succeed even when the subsequent cache flush is refused.
     weights_loaded: bool = False
+    cache_flush_attempted: bool = False
 
 
 class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
@@ -2426,6 +2436,7 @@ class UpdateWeightsFromTensorReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str
     weights_loaded: bool = False
+    cache_flush_attempted: bool = False
 
 
 class InitWeightsSendGroupForRemoteInstanceReqInput(BaseReq, kw_only=True):
@@ -2579,6 +2590,8 @@ class BeginWeightUpdateReqInput(BaseReq, kw_only=True):
     # Check version-update support before the trainer enters its broadcast.
     # This does not publish a version or replace the version on each load call.
     weight_version: Optional[str] = None
+    # Internal multi-shard coordination; rid identifies the prepared operation.
+    phase: Literal["execute", "prepare", "commit", "cancel"] = "execute"
 
 
 class BeginWeightUpdateReqOutput(BaseReq, kw_only=True):
@@ -2588,6 +2601,8 @@ class BeginWeightUpdateReqOutput(BaseReq, kw_only=True):
 
 class EndWeightUpdateReqInput(BaseReq, kw_only=True):
     """Close the weight-update session opened by BeginWeightUpdateReqInput."""
+
+    phase: Literal["execute", "prepare", "commit", "cancel"] = "execute"
 
 
 class EndWeightUpdateReqOutput(BaseReq, kw_only=True):

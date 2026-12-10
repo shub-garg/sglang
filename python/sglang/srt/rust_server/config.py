@@ -100,6 +100,7 @@ def _build_server_args(
         "node_rank": get_parallel().node_rank,
         "nnodes": get_parallel().nnodes,
         "dp_size": get_parallel().num_dp_ranks,
+        "pp_size": get_parallel().pp_size,
         "dp_rank": select_kv_publisher_dp_rank(
             get_parallel().attn_dp_size,
             get_parallel().attn_dp_rank,
