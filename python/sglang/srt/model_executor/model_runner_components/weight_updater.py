@@ -281,7 +281,14 @@ class WeightUpdater:
             load_config=load_config,
         )
 
-        if recapture_cuda_graph and (
+        self.recapture_cuda_graph_if_requested(recapture_cuda_graph)
+
+        logger.info("Update weights end.")
+        return True, "Succeeded to update model weights."
+
+    @_in_weight_scope
+    def recapture_cuda_graph_if_requested(self, requested: bool) -> None:
+        if requested and (
             self.device == "cuda"
             or self.device == "musa"
             or self.device == "mlu"
@@ -291,9 +298,6 @@ class WeightUpdater:
             )
         ):
             self.recapture_cuda_graph()
-
-        logger.info("Update weights end.")
-        return True, "Succeeded to update model weights."
 
     def receive_weights_from_distributed(
         self: WeightUpdater,

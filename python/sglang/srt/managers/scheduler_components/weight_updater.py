@@ -180,28 +180,96 @@ class SchedulerWeightUpdaterManager:
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
+    def _agree_native_update(self, success: bool, message: str) -> Tuple[bool, str]:
+        parallel = get_parallel()
+        if parallel.tp_size == 1:
+            return success, message
+        # With local control broadcast, other attention-DP shards may still be
+        # running batch synchronization. Only the ranks handling this request
+        # can participate in its outcome agreement.
+        error = None if success else f"TP rank {parallel.tp_rank}: {message}"
+        errors = [
+            error
+            for error in control_request_all_gather_object(error)
+            if error is not None
+        ]
+        return (False, " | ".join(dict.fromkeys(errors))) if errors else (True, message)
+
+    def _run_native_update(
+        self, update: Callable[[], Tuple[bool, str]]
+    ) -> Tuple[bool, str]:
+        # An unexpected exception propagates at once to the scheduler's termination path:
+        # a peer may be in a collective (graph capture) that a gather here would not join.
+        try:
+            success, message = update()
+        except Exception:
+            logger.exception("Native weight update failed on this TP rank")
+            raise
+        return self._agree_native_update(success, message)
+
+    def _update_native_runners(
+        self,
+        recv_req,
+        *,
+        selector: str,
+        update: Callable[[Any], Tuple[bool, str]],
+        session_load: bool = False,
+        release_weights: Optional[Callable[[], None]] = None,
+        after_load: Optional[Callable[[Any], None]] = None,
+    ) -> Tuple[bool, str]:
+        success, message = True, "Success"
+        attempted = False
+        for _, runner in self._select_runners(selector):
+            attempted = True
+            # Agree after each runner: a peer that failed the target must not
+            # leave successful ranks entering the draft's loading operations.
+            success, message = self._run_native_update(lambda: update(runner))
+            if not success:
+                break
+            if after_load is not None:
+                # Graph warmup may use TP collectives; load agreement comes first.
+                after_load(runner)
+
+        if release_weights is not None:
+            release_weights()
+
+        if success:
+            if session_load:
+                self._session = msgspec.structs.replace(
+                    self._session, loaded_weights=True
+                )
+            self.record_weight_version_after_update(recv_req.weight_version)
+        if attempted and recv_req.flush_cache:
+            # A failed loader may already have written weights. All ranks must
+            # enter invalidation, including those whose local loader failed.
+            flushed, flush_message = self._run_native_update(
+                lambda: self.flush_cache_after_weight_update(recv_req, True, "Success")
+            )
+            if not flushed:
+                message = flush_message if success else f"{message} | {flush_message}"
+                success = False
+        return success, message
+
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
-            success, message = True, "Succeeded to update model weights."
-            target_updated = False
-            for role, runner in self._select_runners():
-                success, message = runner.weight_updater.update_weights_from_disk(
+            success, message = self._update_native_runners(
+                recv_req,
+                selector="all",
+                update=lambda runner: runner.weight_updater.update_weights_from_disk(
                     recv_req.model_path,
                     recv_req.load_format,
-                    recapture_cuda_graph=recv_req.recapture_cuda_graph,
+                    recapture_cuda_graph=False,
+                ),
+                after_load=(
+                    lambda runner: (
+                        runner.weight_updater.recapture_cuda_graph_if_requested(True)
+                    )
                 )
-                if not success:
-                    break
-                target_updated |= role == "target"
-            if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
-            # the served weights changed even if a draft runner failed afterwards
-            if target_updated:
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
+                if recv_req.recapture_cuda_graph
+                else None,
+            )
             if not success:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
@@ -257,16 +325,16 @@ class SchedulerWeightUpdaterManager:
                 success, message = False, f"Failed to receive weights: {e}"
                 logger.error(message)
             else:
-                success, message = self._load_into_selected_runners(
-                    weights, recv_req.selector
-                )
+                success, message = True, "Success"
+            success, message = self._agree_native_update(success, message)
             if success:
-                self._session = msgspec.structs.replace(
-                    self._session, loaded_weights=True
-                )
-                self.record_weight_version_after_update(recv_req.weight_version)
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
+                success, message = self._update_native_runners(
+                    recv_req,
+                    selector=recv_req.selector,
+                    update=lambda runner: (
+                        runner.weight_updater.load_weights_from_distributed(weights)
+                    ),
+                    session_load=True,
                 )
             return UpdateWeightsFromDistributedReqOutput(
                 success=success, message=message
@@ -295,33 +363,38 @@ class SchedulerWeightUpdaterManager:
             )
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
-            named_tensors = self.tp_worker.deserialize_own_rank(
-                recv_req.serialized_named_tensors
-            )
-            runners = self._select_runners(recv_req.selector)
-            # A PP stage hosting none of the selected runners must not open the handles.
-            if runners and recv_req.load_format != "flattened_bucket":
-                named_tensors = unwrap_local_serialized_tensors(
-                    named_tensors, device=self.tp_worker.model_runner.device
+            try:
+                named_tensors = self.tp_worker.deserialize_own_rank(
+                    recv_req.serialized_named_tensors
                 )
-            success, message = True, "Success"
-            for _, runner in runners:
-                success, message = runner.weight_updater.update_weights_from_tensor(
+                runners = self._select_runners(recv_req.selector)
+                # A PP stage hosting none of the selected runners must not open the handles.
+                if runners and recv_req.load_format != "flattened_bucket":
+                    named_tensors = unwrap_local_serialized_tensors(
+                        named_tensors, device=self.tp_worker.model_runner.device
+                    )
+            except Exception:
+                logger.exception("Failed to deserialize weights on this TP rank")
+                raise
+
+            def release_weights():
+                nonlocal named_tensors
+                # Match the native path: release rebuilt IPC tensors before
+                # torch_empty_cache runs during the cache flush.
+                del named_tensors
+
+            # Deserialization either succeeds or raises; there is no recoverable
+            # outcome to agree on before the per-runner load agreement below.
+            success, message = self._update_native_runners(
+                recv_req,
+                selector=recv_req.selector,
+                update=lambda runner: runner.weight_updater.update_weights_from_tensor(
                     named_tensors=named_tensors,
                     load_format=recv_req.load_format,
-                )
-                if not success:
-                    break
-            # Dropped before the flush, so torch_empty_cache can return their blocks.
-            del named_tensors
-            if success:
-                self._session = msgspec.structs.replace(
-                    self._session, loaded_weights=True
-                )
-                self.record_weight_version_after_update(recv_req.weight_version)
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
+                ),
+                session_load=True,
+                release_weights=release_weights,
+            )
             if not success:
                 logger.error(message)
             control_request_barrier()
@@ -331,22 +404,13 @@ class SchedulerWeightUpdaterManager:
         """Update the online model parameter from IPC for checkpoint-engine integration."""
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
-            success, message = True, "Succeeded to update model weights."
-            target_updated = False
-            for role, runner in self._select_runners():
-                success, message = runner.weight_updater.update_weights_from_ipc(
+            success, message = self._update_native_runners(
+                recv_req,
+                selector="all",
+                update=lambda runner: runner.weight_updater.update_weights_from_ipc(
                     recv_req
-                )
-                if not success:
-                    break
-                target_updated |= role == "target"
-            if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
-            # the served weights changed even if a draft runner failed afterwards
-            if target_updated:
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
+                ),
+            )
             if not success:
                 logger.error(message)
             control_request_barrier()
