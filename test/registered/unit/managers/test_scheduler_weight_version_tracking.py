@@ -308,7 +308,9 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         gather.start()
         self.addCleanup(gather.stop)
-        override = get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
+        override = get_parallel().override(
+            tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, attn_dp_enabled=False
+        )
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
         cache_patcher = patch(
@@ -391,6 +393,98 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 
 class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
+    def test_malformed_distributed_manifest_is_rejected_without_receiving(self):
+        # Every rank sees the same invalid manifest before any wire operation;
+        # returning that error must leave the server and session usable.
+        runner = _runner()
+        manager = self._manager(runner)
+        runner.weight_updater.receive_weights_from_distributed.side_effect = (
+            lambda **kw: runner_updater.WeightUpdater.receive_weights_from_distributed(
+                SimpleNamespace(_model_update_group={"g": object()}, device="cpu"), **kw
+            )
+        )
+        request = _request(
+            names=["a", "b"], dtypes=["float32", "float32"], shapes=[[1]]
+        )
+        result = manager.update_weights_from_distributed(request)
+        self.assertFalse(result.success)
+        self.assertIn("equal lengths", result.message)
+        runner.weight_updater.receive_weights_from_distributed.assert_not_called()
+        self.assertIsNotNone(manager._session)
+
+    def test_refused_native_bucket_does_not_rescale_existing_weights_on_end(self):
+        for native_attempt in (True, False):
+            with self.subTest(native_attempt=native_attempt):
+                norms = torch.ones(2)
+                runner = _runner()
+
+                def end(*, run_post_load):
+                    if run_post_load:
+                        norms.mul_(2)
+
+                runner.weight_updater.end_weight_update.side_effect = end
+                manager = self._manager(runner)
+                manager.is_fully_idle = lambda **kwargs: False
+                if native_attempt:
+                    result = manager.update_weights_from_tensor(_request())
+                    self.assertFalse(result.success)
+                    runner.weight_updater.update_weights_from_tensor.assert_not_called()
+                manager.end_weight_update(EndWeightUpdateReqInput())
+                self.assertEqual(
+                    norms.tolist(), [1.0, 1.0] if native_attempt else [2.0, 2.0]
+                )
+
+    def test_local_attention_dp_recapture_rejects_before_loading(self):
+        runner = _runner()
+        manager = self._manager(runner, session=False)
+        with get_parallel().override(
+            tp_size=4,
+            attn_dp_enabled=True,
+            attn_dp_size=2,
+            num_dp_ranks=2,
+            enable_dp_attention_local_control_broadcast=True,
+        ):
+            result = manager.update_weights_from_disk(
+                _request(recapture_cuda_graph=True)
+            )
+        self.assertFalse(result.success)
+        runner.weight_updater.update_weights_from_disk.assert_not_called()
+        runner.weight_updater.recapture_cuda_graph_if_requested.assert_not_called()
+
+    def test_instanttensor_prerequisites_are_agreed_before_starting_the_iterator(self):
+        for local_error in (False, True):
+            with self.subTest(local_error=local_error):
+                runner = _runner()
+                manager = self._manager(runner, session=False)
+                # Starting this loader represents entering a communicator whose
+                # peer cannot join because its optional dependency is missing.
+                runner.weight_updater.update_weights_from_disk.side_effect = (
+                    RuntimeError("peer cannot join iterator")
+                )
+                with (
+                    get_parallel().override(tp_size=2),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.prepare_instanttensor_load",
+                        create=True,
+                        side_effect=ImportError("missing InstantTensor")
+                        if local_error
+                        else None,
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                        side_effect=lambda value: [
+                            value,
+                            "TP rank 1: missing InstantTensor",
+                        ],
+                    ),
+                ):
+                    result = manager.update_weights_from_disk(
+                        _request(load_format="instanttensor", flush_cache=False)
+                    )
+                self.assertFalse(result.success)
+                self.assertIn("InstantTensor", result.message)
+                runner.weight_updater.update_weights_from_disk.assert_not_called()
+
     def test_draft_only_reload_flushes_the_stage_without_a_draft(self):
         """DFLASH owns a draft on one PP stage, but matching prefix caches
         must be invalidated on both stages after a draft-only reload."""

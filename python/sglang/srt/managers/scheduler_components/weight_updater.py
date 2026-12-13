@@ -69,8 +69,9 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
+from sglang.srt.model_loader.weight_utils import prepare_instanttensor_load
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, is_control_broadcast_local
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -126,6 +127,9 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
     loaded_weights: bool = False
+    # A rejected native bucket still differs from an out-of-band writer:
+    # end must not rerun the model's non-idempotent whole-model hook.
+    native_update_attempted: bool = False
 
 
 @dataclass(kw_only=True, slots=True)
@@ -293,6 +297,24 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
+        if (
+            recv_req.recapture_cuda_graph
+            and is_control_broadcast_local()
+            and get_parallel().num_dp_ranks > 1
+        ):
+            return UpdateWeightFromDiskReqOutput(
+                success=False,
+                message="Graph recapture requires global control broadcast across attention-DP shards.",
+            )
+        if recv_req.load_format == "instanttensor":
+            try:
+                prepare_instanttensor_load(())
+                ready, message = True, "Success"
+            except Exception as error:
+                ready, message = False, f"InstantTensor load prerequisites: {error}"
+            ready, message = self._agree_native_update(ready, message)
+            if not ready:
+                return UpdateWeightFromDiskReqOutput(success=False, message=message)
         if error := self._weight_update_error("update_weights_from_disk"):
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=error, num_paused_requests=0
@@ -380,6 +402,16 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_distributed must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        self._session = msgspec.structs.replace(
+            self._session, native_update_attempted=True
+        )
+        if not len(recv_req.names) == len(recv_req.dtypes) == len(recv_req.shapes):
+            return UpdateWeightsFromDistributedReqOutput(
+                success=False,
+                message="Weight update metadata must have equal lengths: "
+                f"names={len(recv_req.names)}, dtypes={len(recv_req.dtypes)}, "
+                f"shapes={len(recv_req.shapes)}",
+            )
         if error := self._weight_update_error(
             "update_weights_from_distributed", recv_req.selector
         ):
@@ -434,6 +466,9 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_tensor must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        self._session = msgspec.structs.replace(
+            self._session, native_update_attempted=True
+        )
         if error := self._weight_update_error(
             "update_weights_from_tensor", recv_req.selector
         ):
@@ -523,7 +558,9 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="no weight-update session is open; call begin_weight_update() first",
             )
-        run_post_load = not self._session.loaded_weights
+        run_post_load = not (
+            self._session.loaded_weights or self._session.native_update_attempted
+        )
         self.scheduler.wait_for_launched_forward()
         errors = []
         for role, runner in self._select_runners(self._session.selector):

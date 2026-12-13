@@ -56,8 +56,13 @@ class TestWeightUpdateScope(CustomTestCase):
     def test_disk_source_is_checked_before_restore_and_keeps_its_first_tensor(self):
         """Lazy empty-checkpoint errors must precede storage restoration;
         checking the iterator must not consume the first valid weight."""
-        for empty in (False, True):
-            with self.subTest(empty=empty):
+        for empty, load_format in (
+            (False, "safetensors"),
+            (True, "safetensors"),
+            (True, "instanttensor"),
+            ("late", "instanttensor"),
+        ):
+            with self.subTest(empty=empty, load_format=load_format):
                 _, updater = self._updater(False)
                 updater = replace(
                     updater,
@@ -67,9 +72,11 @@ class TestWeightUpdateScope(CustomTestCase):
                 seen = []
 
                 def weights(*args):
-                    if empty:
+                    if empty is True:
                         raise ValueError("empty checkpoint")
                     yield "first", torch.ones(1)
+                    if empty == "late":
+                        raise ValueError("empty checkpoint")
                     yield "second", torch.ones(1)
 
                 loader._get_weights_iterator.side_effect = weights
@@ -100,12 +107,27 @@ class TestWeightUpdateScope(CustomTestCase):
                         "restore_weights_before_loading",
                     ) as restore,
                 ):
-                    success, _ = updater.update_weights_from_disk(
-                        "checkpoint", "safetensors"
-                    )
+                    if load_format == "instanttensor":
+                        # A peer may already be entering the distributed iterator;
+                        # do not turn a local first-read exception into a load vote.
+                        with self.assertRaisesRegex(ValueError, "empty checkpoint"):
+                            updater.update_weights_from_disk("checkpoint", load_format)
+                        success = False
+                    else:
+                        success, _ = updater.update_weights_from_disk(
+                            "checkpoint", load_format
+                        )
                 self.assertEqual(success, not empty)
-                self.assertEqual(restore.call_count, 0 if empty else 1)
-                self.assertEqual(seen, [] if empty else ["first", "second"])
+                self.assertEqual(restore.call_count, 0 if empty is True else 1)
+                self.assertEqual(loader._get_weights_iterator.call_count, 1)
+                self.assertEqual(
+                    seen,
+                    ["first"]
+                    if empty == "late"
+                    else []
+                    if empty
+                    else ["first", "second"],
+                )
 
     def test_deferred_graph_recapture_reenters_the_owning_model_scope(self):
         """Moving recapture past load agreement must retain the target/draft

@@ -19,7 +19,7 @@ from typing import (
 
 import torch
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     _modules_with_quant_method,
@@ -273,6 +273,10 @@ class WeightUpdater:
             try:
                 weight_iter = get_weight_iter(self.model_config)
             except Exception as e:
+                if load_config.load_format == LoadFormat.INSTANTTENSOR:
+                    # Prerequisites were voted on before entry. A peer can now
+                    # be inside communicator setup or an iterator collective.
+                    raise
                 message = (
                     f"Failed to get weights iterator: {e or 'no matching weights'}."
                 )
@@ -280,6 +284,10 @@ class WeightUpdater:
             try:
                 model = model_load_weights(self.get_model(), weight_iter)
             except Exception as e:
+                if load_config.load_format == LoadFormat.INSTANTTENSOR:
+                    # Re-entering a distributed iterator for rollback can strand
+                    # peers that are still consuming its original communicator.
+                    raise
                 message = (
                     f"Failed to update weights: {e}.\nRolling back to original weights."
                 )
