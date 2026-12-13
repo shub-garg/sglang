@@ -31,6 +31,7 @@ from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     get_pp_stage_load_group,
+    prepare_instanttensor_load,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -53,6 +54,11 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+PreparedWeightLoad = Tuple[
+    DefaultModelLoader, Optional[DefaultModelLoader.ResolvedSource]
+]
 
 
 def _unsupported_derived_weight_cache_error(
@@ -208,6 +214,29 @@ class WeightUpdater:
         return _unsupported_derived_weight_cache_error(self.get_model())
 
     @_in_weight_scope
+    def prepare_weights_from_disk(
+        self, model_path: str, load_format: str, *, load_group: Any = None
+    ) -> PreparedWeightLoad:
+        """Prepare local loader state; the scheduler agrees before iterator entry."""
+        self.model_config.model_path = model_path
+        config = LoadConfig(load_format=load_format, load_group=load_group)
+        loader = get_model_loader(config, self.model_config)
+        if not isinstance(loader, DefaultModelLoader):
+            raise ValueError(f"Failed to get model loader: {loader}.")
+        resolved = None
+        if config.load_format == LoadFormat.INSTANTTENSOR:
+            # Fail missing dependencies before any checkpoint download, then
+            # validate the resolved files before any iterator can create a group.
+            prepare_instanttensor_load((), config.model_loader_extra_config)
+            resolved = loader.resolve_weight_source(
+                DefaultModelLoader.Source.init_new(self.model_config, self.get_model())
+            )
+            prepare_instanttensor_load(
+                resolved.weight_files, config.model_loader_extra_config
+            )
+        return loader, resolved
+
+    @_in_weight_scope
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
@@ -215,6 +244,7 @@ class WeightUpdater:
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
         on_load_start: Optional[Callable[[], None]] = None,
+        prepared: Optional[PreparedWeightLoad] = None,
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
@@ -228,21 +258,25 @@ class WeightUpdater:
         )
 
         target_device = torch.device(self.device)
-        self.model_config.model_path = model_path
-        # PP stages handle disk updates sequentially, unlike cold startup.
-        load_config = LoadConfig(
-            load_format=load_format, load_group=get_pp_stage_load_group()
-        )
-
-        # Only support DefaultModelLoader for now
-        loader = get_model_loader(load_config, self.model_config)
-        if not isinstance(loader, DefaultModelLoader):
-            message = f"Failed to get model loader: {loader}."
-            return False, message
+        try:
+            loader, resolved = (
+                prepared
+                if prepared is not None
+                else self.prepare_weights_from_disk(
+                    model_path, load_format, load_group=get_pp_stage_load_group()
+                )
+            )
+        except Exception as error:
+            return False, f"Failed to prepare weights: {error}"
+        load_config = loader.load_config
 
         def get_weight_iter(config):
-            weight_iter = loader._get_weights_iterator(
-                DefaultModelLoader.Source.init_new(config, self.get_model())
+            weight_iter = (
+                loader._get_weights_iterator(resolved.source, resolved_source=resolved)
+                if resolved is not None
+                else loader._get_weights_iterator(
+                    DefaultModelLoader.Source.init_new(config, self.get_model())
+                )
             )
             if weight_name_filter is not None:
                 weight_iter = (

@@ -69,7 +69,6 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
-from sglang.srt.model_loader.weight_utils import prepare_instanttensor_load
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, is_control_broadcast_local
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
@@ -295,6 +294,41 @@ class SchedulerWeightUpdaterManager:
                 success = False
         return success, message
 
+    def _prepare_disk_weights(self, recv_req):
+        """Agree on local loader preparation before any rank enters its iterator."""
+        error = self._weight_update_error("update_weights_from_disk")
+        prepared_weights = {}
+        if recv_req.load_format == "instanttensor":
+            ready, message = self._agree_native_update(
+                error is None, error or "Success"
+            )
+            if not ready:
+                return False, message, {}
+            # This is the TP cohort that voted, including independent plain-DP
+            # replicas. The follow-up loader-cohort layer supports local attn-DP.
+            load_group = get_parallel().tp_group
+            for _, runner in self._select_runners("all"):
+                try:
+                    prepared_weights[id(runner)] = (
+                        runner.weight_updater.prepare_weights_from_disk(
+                            recv_req.model_path,
+                            recv_req.load_format,
+                            load_group=load_group,
+                        )
+                    )
+                    ready, message = True, "Success"
+                except Exception as prepare_error:
+                    ready, message = (
+                        False,
+                        f"Failed to prepare weights: {prepare_error}",
+                    )
+                ready, message = self._agree_native_update(ready, message)
+                if not ready:
+                    return False, message, {}
+        elif error is not None:
+            return False, error, {}
+        return True, "Success", prepared_weights
+
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         if (
@@ -306,19 +340,18 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="Graph recapture requires global control broadcast across attention-DP shards.",
             )
-        if recv_req.load_format == "instanttensor":
-            try:
-                prepare_instanttensor_load(())
-                ready, message = True, "Success"
-            except Exception as error:
-                ready, message = False, f"InstantTensor load prerequisites: {error}"
-            ready, message = self._agree_native_update(ready, message)
-            if not ready:
-                return UpdateWeightFromDiskReqOutput(success=False, message=message)
-        if error := self._weight_update_error("update_weights_from_disk"):
+        if (
+            recv_req.load_format == "instanttensor"
+            and is_control_broadcast_local()
+            and get_parallel().num_dp_ranks > 1
+        ):
             return UpdateWeightFromDiskReqOutput(
-                success=False, message=error, num_paused_requests=0
+                success=False,
+                message="InstantTensor online loading requires global control broadcast across attention-DP shards.",
             )
+        ready, message, prepared_weights = self._prepare_disk_weights(recv_req)
+        if not ready:
+            return UpdateWeightFromDiskReqOutput(success=False, message=message)
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             started = False
@@ -335,6 +368,7 @@ class SchedulerWeightUpdaterManager:
                     recv_req.load_format,
                     recapture_cuda_graph=False,
                     on_load_start=on_load_start,
+                    prepared=prepared_weights.get(id(runner)),
                 )
 
             success, message = self._update_native_runners(
@@ -615,21 +649,27 @@ class SchedulerWeightUpdaterManager:
             except Exception as e:
                 logger.exception("weight transport failed on this TP rank")
                 weights, error = [], f"TP rank {context.tp_rank}: {e}"
+            if error is None and not weights:
+                # A successful direct writer supersedes any prior native bucket,
+                # including a refused one. End must rebuild its derived weights.
+                self._session = msgspec.structs.replace(
+                    self._session, loaded_weights=False, native_update_attempted=False
+                )
             if error is None and weights:
                 loaded, message = self._load_into_selected_runners(
                     weights, recv_req.selector
                 )
                 if not loaded:
                     error = f"TP rank {context.tp_rank}: {message}"
+                else:
+                    self._session = msgspec.structs.replace(
+                        self._session, loaded_weights=True
+                    )
             # only TP rank 0 replies, so its reply must carry every rank's outcome
             success, message, counts = self._agree_across_tp_ranks(
                 error=error, count=len(weights)
             )
             if success:
-                if any(counts):
-                    self._session = msgspec.structs.replace(
-                        self._session, loaded_weights=True
-                    )
                 self.record_weight_version_after_update(recv_req.weight_version)
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message

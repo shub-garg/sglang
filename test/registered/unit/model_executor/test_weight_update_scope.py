@@ -53,6 +53,61 @@ def _moe_view():
 
 
 class TestWeightUpdateScope(CustomTestCase):
+    def test_instanttensor_file_discovery_error_is_recoverable_before_entry(self):
+        # File discovery precedes communicator creation and writes. A rejected
+        # empty directory must return an error without restoring model storage.
+        _, updater = self._updater(False)
+        updater = replace(
+            updater, model_config=SimpleNamespace(model_path="old", dtype=torch.float32)
+        )
+        loader = updater_module.DefaultModelLoader(
+            updater_module.LoadConfig(load_format="instanttensor")
+        )
+        source = SimpleNamespace(
+            model_or_path="empty",
+            revision=None,
+            fall_back_to_pt=False,
+            allow_patterns_overrides=None,
+            safetensors_index_file=None,
+            model_config=None,
+        )
+        with (
+            mock.patch.object(updater_module, "assert_weight_cache_inactive"),
+            mock.patch.object(
+                updater_module,
+                "_unsupported_derived_weight_cache_error",
+                return_value=None,
+            ),
+            mock.patch.object(
+                updater_module, "get_available_gpu_memory", return_value=1.0
+            ),
+            mock.patch.object(updater_module, "get_model_loader", return_value=loader),
+            mock.patch.object(updater_module, "prepare_instanttensor_load"),
+            mock.patch.object(
+                updater_module.DefaultModelLoader.Source,
+                "init_new",
+                return_value=source,
+            ),
+            mock.patch.object(
+                loader,
+                "_prepare_weights",
+                side_effect=FileNotFoundError("empty checkpoint directory"),
+            ),
+            mock.patch.object(
+                loader, "_get_weights_iterator", wraps=loader._get_weights_iterator
+            ) as iterator,
+            mock.patch.object(
+                updater_module.DefaultModelLoader, "restore_weights_before_loading"
+            ) as restore,
+        ):
+            success, message = updater.update_weights_from_disk(
+                "empty", "instanttensor"
+            )
+        self.assertFalse(success)
+        self.assertIn("empty checkpoint directory", message)
+        iterator.assert_not_called()
+        restore.assert_not_called()
+
     def test_disk_source_is_checked_before_restore_and_keeps_its_first_tensor(self):
         """Lazy empty-checkpoint errors must precede storage restoration;
         checking the iterator must not consume the first valid weight."""
@@ -71,7 +126,11 @@ class TestWeightUpdateScope(CustomTestCase):
                 loader = mock.Mock(spec=updater_module.DefaultModelLoader)
                 seen = []
 
-                def weights(*args):
+                def get_loader(config, model_config):
+                    loader.load_config = config
+                    return loader
+
+                def weights(*args, **kwargs):
                     if empty is True:
                         raise ValueError("empty checkpoint")
                     yield "first", torch.ones(1)
@@ -96,8 +155,9 @@ class TestWeightUpdateScope(CustomTestCase):
                         updater_module, "get_available_gpu_memory", return_value=1.0
                     ),
                     mock.patch.object(
-                        updater_module, "get_model_loader", return_value=loader
+                        updater_module, "get_model_loader", side_effect=get_loader
                     ),
+                    mock.patch.object(updater_module, "prepare_instanttensor_load"),
                     mock.patch.object(updater_module, "_discard_pending_weight_halves"),
                     mock.patch.object(
                         updater_module.DefaultModelLoader.Source, "init_new"
@@ -128,6 +188,27 @@ class TestWeightUpdateScope(CustomTestCase):
                     if empty
                     else ["first", "second"],
                 )
+
+    def test_disk_preparation_selects_the_loader_in_its_owning_model_scope(self):
+        # Preparation runs directly from the scheduler, before update's model
+        # scope. A draft must not prepare a loader with target execution choices.
+        for is_draft in (False, True):
+            with self.subTest(is_draft=is_draft):
+                _, updater = self._updater(is_draft)
+                updater = replace(
+                    updater, model_config=SimpleNamespace(model_path="old")
+                )
+                target = mock.Mock(spec=updater_module.DefaultModelLoader)
+                draft = mock.Mock(spec=updater_module.DefaultModelLoader)
+
+                def select(config, model_config):
+                    return draft if _moe_view() == _DRAFT_VIEW else target
+
+                with mock.patch.object(
+                    updater_module, "get_model_loader", side_effect=select
+                ):
+                    loader, _ = updater.prepare_weights_from_disk("new", "safetensors")
+                self.assertIs(loader, draft if is_draft else target)
 
     def test_deferred_graph_recapture_reenters_the_owning_model_scope(self):
         """Moving recapture past load agreement must retain the target/draft

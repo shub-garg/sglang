@@ -393,6 +393,30 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 
 class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
+    def test_local_dp_instanttensor_rejects_before_starting_a_world_loader(self):
+        # The local DP vote cannot authorize an iterator using the full TP/world
+        # group: another independently scheduled shard may have refused.
+        runner = _runner()
+        manager = self._manager(runner, session=False)
+        with (
+            get_parallel().override(
+                tp_size=4,
+                attn_dp_enabled=True,
+                attn_dp_size=2,
+                num_dp_ranks=2,
+                enable_dp_attention_local_control_broadcast=True,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.prepare_instanttensor_load",
+                create=True,
+            ),
+        ):
+            result = manager.update_weights_from_disk(
+                _request(load_format="instanttensor")
+            )
+        self.assertFalse(result.success)
+        runner.weight_updater.update_weights_from_disk.assert_not_called()
+
     def test_malformed_distributed_manifest_is_rejected_without_receiving(self):
         # Every rank sees the same invalid manifest before any wire operation;
         # returning that error must leave the server and session usable.
@@ -452,38 +476,61 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
         runner.weight_updater.recapture_cuda_graph_if_requested.assert_not_called()
 
     def test_instanttensor_prerequisites_are_agreed_before_starting_the_iterator(self):
-        for local_error in (False, True):
-            with self.subTest(local_error=local_error):
+        for failure in ("local", "peer", None):
+            with self.subTest(failure=failure):
                 runner = _runner()
                 manager = self._manager(runner, session=False)
-                # Starting this loader represents entering a communicator whose
-                # peer cannot join because its optional dependency is missing.
-                runner.weight_updater.update_weights_from_disk.side_effect = (
-                    RuntimeError("peer cannot join iterator")
+                group = SimpleNamespace(
+                    cpu_group=object(), device_group=object(), world_size=2
                 )
+                plan = object()
+                events = []
+
+                def prepare(*args, **kwargs):
+                    events.append("prepare")
+                    if failure == "local":
+                        raise ImportError("missing InstantTensor")
+                    return plan
+
+                def load(*args, prepared=None, **kwargs):
+                    self.assertIs(prepared, plan)
+                    events.append("load")
+                    return True, "loaded"
+
+                def gather(value):
+                    events.append("agree")
+                    error = (
+                        "TP rank 1: missing InstantTensor"
+                        if failure == "peer" and "prepare" in events
+                        else None
+                    )
+                    return [value, (error, True) if isinstance(value, tuple) else error]
+
+                runner.weight_updater.prepare_weights_from_disk.side_effect = prepare
+                runner.weight_updater.update_weights_from_disk.side_effect = load
                 with (
-                    get_parallel().override(tp_size=2),
-                    patch(
-                        "sglang.srt.managers.scheduler_components.weight_updater.prepare_instanttensor_load",
-                        create=True,
-                        side_effect=ImportError("missing InstantTensor")
-                        if local_error
-                        else None,
-                    ),
+                    get_parallel().override(tp_size=2, tp_group=group),
                     patch(
                         "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
-                        side_effect=lambda value: [
-                            value,
-                            "TP rank 1: missing InstantTensor",
-                        ],
+                        side_effect=gather,
                     ),
                 ):
                     result = manager.update_weights_from_disk(
                         _request(load_format="instanttensor", flush_cache=False)
                     )
-                self.assertFalse(result.success)
-                self.assertIn("InstantTensor", result.message)
-                runner.weight_updater.update_weights_from_disk.assert_not_called()
+                self.assertEqual(result.success, failure is None)
+                runner.weight_updater.prepare_weights_from_disk.assert_called_once_with(
+                    "m", "instanttensor", load_group=group
+                )
+                if failure:
+                    self.assertIn("InstantTensor", result.message)
+                    runner.weight_updater.update_weights_from_disk.assert_not_called()
+                else:
+                    self.assertLess(events.index("prepare"), events.index("load"))
+                    self.assertIn(
+                        "agree",
+                        events[events.index("prepare") + 1 : events.index("load")],
+                    )
 
     def test_draft_only_reload_flushes_the_stage_without_a_draft(self):
         """DFLASH owns a draft on one PP stage, but matching prefix caches
@@ -1102,6 +1149,46 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         platform.start()
         self.addCleanup(platform.stop)
         return manager
+
+    def test_direct_plugin_retry_rebuilds_derived_weights_after_a_native_bucket(self):
+        # A direct writer replaces a refused or successfully loaded native
+        # bucket in the same session. End must rebuild from the final weights.
+        for refused, peer_native in ((True, False), (False, False), (True, True)):
+            with (
+                self.subTest(refused=refused, peer_native=peer_native),
+                get_parallel().override(tp_size=2 if peer_native else 1),
+            ):
+                values = {"weight": 2, "derived": 4}
+                runner = _runner()
+
+                def direct(*, context, payload):
+                    values["weight"] = 5
+                    return []
+
+                manager = self._manager_serving({"direct": direct}, target=runner)
+                manager.is_fully_idle = lambda **kwargs: not refused
+
+                def end(*, run_post_load):
+                    if run_post_load:
+                        values["derived"] = values["weight"] * 2
+
+                runner.weight_updater.end_weight_update.side_effect = end
+                native = manager.update_weights_from_tensor(_request())
+                self.assertEqual(native.success, not refused)
+                manager.is_fully_idle = lambda **kwargs: True
+                with patch(
+                    "torch.distributed.all_gather_object",
+                    side_effect=lambda outputs, value, group: outputs.__setitem__(
+                        slice(None),
+                        [(0, None), (1, None)] if peer_native else [(0, None)],
+                    ),
+                ):
+                    result = manager.plugin_weight_update(
+                        PluginWeightUpdateReqInput(handler="direct")
+                    )
+                self.assertTrue(result.success)
+                manager.end_weight_update(EndWeightUpdateReqInput())
+                self.assertEqual(values, {"weight": 5, "derived": 10})
 
     def test_received_tensors_load_into_every_selected_runner(self):
         """Like update_weights_from_distributed: the transport receives, the core loads target and draft."""
