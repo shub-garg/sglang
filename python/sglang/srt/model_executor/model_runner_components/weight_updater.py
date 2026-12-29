@@ -36,6 +36,7 @@ from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     get_pp_stage_load_group,
+    prepare_fastsafetensors_load,
     prepare_instanttensor_load,
 )
 from sglang.srt.platforms import current_platform
@@ -247,16 +248,18 @@ class WeightUpdater:
         if not isinstance(loader, DefaultModelLoader):
             raise ValueError(f"Failed to get model loader: {loader}.")
         resolved = None
-        if config.load_format == LoadFormat.INSTANTTENSOR:
-            # Fail missing dependencies before any checkpoint download, then
-            # validate the resolved files before any iterator can create a group.
-            prepare_instanttensor_load((), config.model_loader_extra_config)
+        if config.load_format in (LoadFormat.INSTANTTENSOR, LoadFormat.FASTSAFETENSORS):
+            if config.load_format == LoadFormat.INSTANTTENSOR:
+                prepare_instanttensor_load((), config.model_loader_extra_config)
+            else:
+                prepare_fastsafetensors_load()
             resolved = loader.resolve_weight_source(
                 DefaultModelLoader.Source.init_new(model_config, self.get_model())
             )
-            prepare_instanttensor_load(
-                resolved.weight_files, config.model_loader_extra_config
-            )
+            if config.load_format == LoadFormat.INSTANTTENSOR:
+                prepare_instanttensor_load(
+                    resolved.weight_files, config.model_loader_extra_config
+                )
         return loader, resolved
 
     @_in_weight_scope
@@ -344,7 +347,10 @@ class WeightUpdater:
             try:
                 weights = get_weight_iter(loader, target_config, resolved)
             except Exception as e:
-                if load_config.load_format == LoadFormat.INSTANTTENSOR:
+                if load_config.load_format in (
+                    LoadFormat.INSTANTTENSOR,
+                    LoadFormat.FASTSAFETENSORS,
+                ):
                     # Prerequisites were voted on before entry. A peer can now
                     # be inside communicator setup or an iterator collective.
                     raise
@@ -357,7 +363,10 @@ class WeightUpdater:
                     self.get_model(), weights, loader, target_config
                 )
             except Exception as e:
-                if load_config.load_format == LoadFormat.INSTANTTENSOR:
+                if load_config.load_format in (
+                    LoadFormat.INSTANTTENSOR,
+                    LoadFormat.FASTSAFETENSORS,
+                ):
                     # Re-entering a distributed iterator for rollback can strand
                     # peers that are still consuming its original communicator.
                     raise

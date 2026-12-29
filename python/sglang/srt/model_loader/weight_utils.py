@@ -1663,42 +1663,16 @@ def _instanttensor_tensors(
             del item
 
 
-def fastsafetensors_weights_iterator(
-    hf_weights_files: List[str],
-    enable_gds: bool = True,
-    drop_cache_after_load: bool = False,
-) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """
-    Iterate over the weights in the model safetensor files
-    using fastsafetensor library to accelerate loading via GPU Direct Storage (if available).
-    """
+def prepare_fastsafetensors_load() -> tuple[torch.device, bool]:
+    """Check local prerequisites without entering loader communication."""
     if SafeTensorsFileLoader is None:
         raise ImportError(
             "Please install fastsafetensors via `pip install fastsafetensors`"
         )
 
-    if torch.distributed.is_initialized():
-        pg = torch.distributed.group.WORLD
-    else:
-        pg = SingleGroup()
-
-    try:
-        rank = pg.rank()
-    except Exception:
-        rank = 0
-
     # The group rank is global; on multi-node TP it exceeds the local GPU count.
     # ModelRunner has already set this process's device (its gpu_id).
     device = torch.device("cuda", torch.cuda.current_device())
-
-    weight_files_sub_lists = [
-        hf_weights_files[i : i + pg.size()]
-        for i in range(0, len(hf_weights_files), pg.size())
-    ]
-
-    _BAR_FORMAT = (
-        "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
-    )
 
     import importlib.metadata
 
@@ -1710,6 +1684,39 @@ def fastsafetensors_weights_iterator(
         ) >= Version("0.5.0")
     except importlib.metadata.PackageNotFoundError:
         fb_close_safe = True
+
+    return device, fb_close_safe
+
+
+def fastsafetensors_weights_iterator(
+    hf_weights_files: List[str],
+    enable_gds: bool = True,
+    drop_cache_after_load: bool = False,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """
+    Iterate over the weights in the model safetensor files
+    using fastsafetensor library to accelerate loading via GPU Direct Storage (if available).
+    """
+    device, fb_close_safe = prepare_fastsafetensors_load()
+
+    if torch.distributed.is_initialized():
+        pg = torch.distributed.group.WORLD
+    else:
+        pg = SingleGroup()
+
+    try:
+        rank = pg.rank()
+    except Exception:
+        rank = 0
+
+    weight_files_sub_lists = [
+        hf_weights_files[i : i + pg.size()]
+        for i in range(0, len(hf_weights_files), pg.size())
+    ]
+
+    _BAR_FORMAT = (
+        "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
+    )
 
     for f_list in tqdm(
         weight_files_sub_lists,

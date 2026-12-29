@@ -196,7 +196,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         gather.start()
         self.addCleanup(gather.stop)
         override = get_parallel().override(
-            tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, attn_dp_enabled=False
+            tp_rank=0, tp_size=1, dp_size=1, pp_rank=0, pp_size=1, attn_dp_enabled=False
         )
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
@@ -407,11 +407,6 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
                     manager = self._manager(
                         runner, session=route in ("tensor", "distributed")
                     )
-                    method = (
-                        getattr(runner.weight_updater, "update_weights_from_" + route)
-                        if route != "distributed"
-                        else runner.weight_updater.load_weights_from_distributed
-                    )
                     if route == "disk":
 
                         def load(*args, on_load_start=None, **kwargs):
@@ -419,7 +414,9 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
                                 on_load_start()
                             return success, "ok" if success else "partial load"
 
-                        method.side_effect = load
+                        runner.weight_updater.update_weights_from_disk.side_effect = (
+                            load
+                        )
                     result = getattr(manager, "update_weights_from_" + route)(
                         _request(flush_cache=False)
                     )
@@ -429,7 +426,14 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
                     )
 
     def test_local_dp_instanttensor_rejects_before_starting_a_world_loader(self):
-        for load_format in ("instanttensor", "InstantTensor", "INSTANTTENSOR"):
+        for load_format in (
+            "instanttensor",
+            "InstantTensor",
+            "INSTANTTENSOR",
+            "fastsafetensors",
+            "FastSafetensors",
+            "FASTSAFETENSORS",
+        ):
             with self.subTest(load_format=load_format):
                 # The local DP vote cannot authorize an iterator using the full TP/world
                 # group: another independently scheduled shard may have refused.
@@ -516,7 +520,14 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
         for failure, load_format in (
             (failure, fmt)
             for failure in ("local", "peer", None)
-            for fmt in ("instanttensor", "InstantTensor", "INSTANTTENSOR")
+            for fmt in (
+                "instanttensor",
+                "InstantTensor",
+                "INSTANTTENSOR",
+                "fastsafetensors",
+                "FastSafetensors",
+                "FASTSAFETENSORS",
+            )
         ):
             with self.subTest(failure=failure, load_format=load_format):
                 runner = _runner()
@@ -561,7 +572,7 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
                     )
                 self.assertEqual(result.success, failure is None)
                 runner.weight_updater.prepare_weights_from_disk.assert_called_once_with(
-                    "m", "instanttensor", load_group=group
+                    "m", load_format.lower(), load_group=group
                 )
                 if failure:
                     self.assertIn("InstantTensor", result.message)

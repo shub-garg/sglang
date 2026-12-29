@@ -318,12 +318,16 @@ class SchedulerWeightUpdaterManager:
         if isinstance(recv_req.load_format, str):
             recv_req.load_format = recv_req.load_format.lower()
 
+    @staticmethod
+    def _uses_collective_disk_loader(recv_req):
+        return recv_req.load_format in ("instanttensor", "fastsafetensors")
+
     def _prepare_disk_weights(self, recv_req):
         """Agree on local loader preparation before any rank enters its iterator."""
         self._normalize_disk_load_format(recv_req)
         error = self._weight_update_error("update_weights_from_disk")
         prepared_weights = {}
-        if recv_req.load_format == "instanttensor":
+        if self._uses_collective_disk_loader(recv_req):
             ready, message = self._agree_native_update(
                 error is None, error or "Success"
             )
@@ -374,6 +378,15 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightFromDiskReqOutput(
                 success=False,
                 message="InstantTensor online loading requires global control broadcast across attention-DP shards.",
+            )
+        if recv_req.load_format == "fastsafetensors" and (
+            get_parallel().pp_size > 1
+            or get_parallel().dp_size > 1
+            or (is_control_broadcast_local() and get_parallel().num_dp_ranks > 1)
+        ):
+            return UpdateWeightFromDiskReqOutput(
+                success=False,
+                message="FastSafetensors online loading requires global control on a single pipeline/data-parallel replica.",
             )
         ready, message, prepared_weights = self._prepare_disk_weights(recv_req)
         if not ready:
